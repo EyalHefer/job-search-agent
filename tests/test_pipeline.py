@@ -22,28 +22,24 @@ def job(key, title, company="", text="post text"):
 class FakeSkills:
     """Plays each skill's part, and records what it was given."""
 
-    def __init__(self, posts, first_scores, page_status, second_scores, rejected=(), shared=(), worker_down=False,
+    def __init__(self, posts, first_scores, page_status, second_scores, rejected=(), worker_down=False,
                  events=()):
         self.posts, self.first_scores, self.page_status = posts, first_scores, page_status
-        self.shared, self.worker_down, self.events = list(shared), worker_down, list(events)
+        self.worker_down, self.events = worker_down, list(events)
         self.second_scores, self.rejected = second_scores, set(rejected)
         self.calls = []
         self.matcher_round = 0
 
     def __call__(self, name, args, data=None):
         self.calls.append((name, [str(a) for a in args], data))
-        if name == "whatsapp-export-reader":
-            return self.posts
         if name == "telegram-inbox":
-            if args[0] in ("pull", "exports") and self.worker_down:
+            if args[0] == "pull" and self.worker_down:
                 raise SkillError("telegram-inbox failed (exit code 1)")
             if args[0] == "pull":
-                return {"pulled": len(self.shared), "saved": len(self.shared), "events": len(self.events)}
-            if args[0] == "exports":
-                return {"downloaded": []}
+                return {"pulled": len(self.posts), "saved": len(self.posts), "events": len(self.events)}
             if args[0] == "events":
                 return self.events
-            return self.shared
+            return self.posts
         if name == "rule-filter":
             return {"kept": [j for j in data if j["key"] not in self.rejected],
                     "rejected": [{"item": j, "rule": "field", "matched": "x"} for j in data if j["key"] in self.rejected]}
@@ -66,7 +62,7 @@ class FakeSkills:
 
 @pytest.fixture
 def config(tmp_path):
-    return Config(skills_dir=tmp_path, exports_dir=tmp_path, profile=tmp_path / "profile.md",
+    return Config(skills_dir=tmp_path, inbox_dir=tmp_path / "inbox", profile=tmp_path / "profile.md",
                   preferences=tmp_path / "prefs.yaml", scoring=tmp_path / "scoring.md", data_dir=tmp_path / "data",
                   read_min_score=65, digest_min_score=70)
 
@@ -97,7 +93,7 @@ def test_second_run_skips_jobs_already_handled(config):
     skills = FakeSkills(posts, {}, {}, {})
     result = run(config, skills, Memory(config.data_dir), NOW, log=lambda m: None)
     assert result.digest == []
-    assert [name for name, _, _ in skills.calls] == ["whatsapp-export-reader"]
+    assert [name for name, _, _ in skills.calls] == ["telegram-inbox"] * 3   # pull, events, read
 
 
 def test_jobs_with_feedback_are_not_shown_again(config):
@@ -133,24 +129,16 @@ def test_second_round_gets_full_text_and_past_feedback(config):
     assert "QA Automation (Acme): applied, reason: good stack" in feedback_file.read_text(encoding="utf-8")
 
 
-def test_jobs_shared_to_the_bot_join_the_exported_ones(config):
-    config.inbox_dir = config.data_dir / "inbox"
-    shared = [{**job("a", "Automation"), "group": "telegram-inbox"}, {**job("t", "Data"), "group": "telegram-inbox"}]
-    skills = FakeSkills([job("a", "Automation")], {"a": 90, "t": 85}, {"a": "open", "t": "open"},
-                        {"a": 90, "t": 85}, shared=shared)
-    result = run(config, skills, Memory(config.data_dir), NOW, log=lambda m: None)
+def test_inbox_is_collected_before_its_posts_are_read(config):
+    skills = FakeSkills([job("a", "Automation")], {"a": 90}, {"a": "open"}, {"a": 90})
+    run(config, skills, Memory(config.data_dir), NOW, log=lambda m: None)
 
-    assert [j["item"]["key"] for j in result.digest] == ["a", "t"]
-    assert result.digest[0]["item"]["group"] == "Jobs group"   # the export's copy is kept
-    assert result.stats["posts"] == 2
     inbox_calls = [args for name, args, _ in skills.calls if name == "telegram-inbox"]
-    assert [a[0] for a in inbox_calls] == ["pull", "exports", "events", "read"]
-    assert inbox_calls[1][1].endswith("telegram")             # shared exports get their own subfolder
-    assert inbox_calls[3][-2:] == ["--since", "2030-01-01T09:00:00"]
+    assert [a[0] for a in inbox_calls] == ["pull", "events", "read"]
+    assert inbox_calls[2][-2:] == ["--since", "2030-01-01T09:00:00"]
 
 
 def test_feedback_from_telegram_is_saved_before_jobs_are_picked(config):
-    config.inbox_dir = config.data_dir / "inbox"
     memory = Memory(config.data_dir)
     memory.save_sent_messages({"jobs": {"55": {"key": "a", "url": job("a", "x")["url"], "title": "Automation"}},
                                "last_event": 0})
@@ -164,21 +152,14 @@ def test_feedback_from_telegram_is_saved_before_jobs_are_picked(config):
 
 
 def test_unreachable_inbox_does_not_stop_the_run(config):
-    config.inbox_dir = config.data_dir / "inbox"
-    shared = [{**job("t", "Data"), "group": "telegram-inbox"}]   # collected on an earlier run
-    skills = FakeSkills([job("a", "Automation")], {"a": 90, "t": 85}, {"a": "open", "t": "open"},
-                        {"a": 90, "t": 85}, shared=shared, worker_down=True)
+    collected_before = [job("a", "Automation"), job("t", "Data")]
+    skills = FakeSkills(collected_before, {"a": 90, "t": 85}, {"a": "open", "t": "open"},
+                        {"a": 90, "t": 85}, worker_down=True)
     logged = []
     result = run(config, skills, Memory(config.data_dir), NOW, log=logged.append)
 
     assert [j["item"]["key"] for j in result.digest] == ["a", "t"]
     assert any("Telegram inbox" in m and "before" in m for m in logged)
-
-
-def test_no_inbox_configured_means_no_inbox_calls(config):
-    skills = FakeSkills([job("a", "Automation")], {"a": 90}, {"a": "open"}, {"a": 90})
-    run(config, skills, Memory(config.data_dir), NOW, log=lambda m: None)
-    assert "telegram-inbox" not in [name for name, _, _ in skills.calls]
 
 
 def test_unread_title_only_job_is_capped_but_read_or_detailed_jobs_are_not():

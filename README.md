@@ -1,6 +1,6 @@
 # Job Search Agent
 
-A personal agent that reads job posts from WhatsApp groups, ranks them against my profile and writes a short digest of the jobs worth applying to, with links.
+A personal agent that reads job posts I copy from WhatsApp groups to a Telegram bot, ranks them against my profile and writes a short digest of the jobs worth applying to, with links.
 
 It only reads. It never applies, logs in, or sends anything in my name. I decide and apply myself.
 
@@ -9,9 +9,9 @@ It runs when I send `/run` to my Telegram bot (on GitHub Actions) or from my lap
 ## How a run works
 
 ```
-Telegram inbox               posts, chat exports and feedback I sent the bot (worker/)
-WhatsApp exports
-  → whatsapp-export-reader   job posts with links, deduplicated by link
+Telegram inbox
+  → telegram-inbox           job posts I shared to the bot and my feedback on the last digest (worker/),
+                             deduplicated by link
   → skip jobs seen before    memory between runs
   → rule-filter              drop senior, wrong field, far locations (keywords, no LLM)
   → profile-matcher          score every job from the post text (Gemini, batches of 25)
@@ -50,11 +50,10 @@ python -m playwright install chromium
 1. Copy `config.example.yaml` to `config.yaml`.
 2. Write your profile, preferences and scoring instructions. Start from [examples/](examples/).
 3. Put a free Gemini API key in the `.env` file: `GEMINI_API_KEY=...`
-4. Export your job groups from WhatsApp (group → More → Export chat → without media) into the exports folder.
-5. Optional, for groups that block exporting: share job posts by hand to a private Telegram bot.
-   Set it up as in [worker/README.md](worker/README.md), then set `inbox_dir` in `config.yaml` and
-   `INBOX_URL` and `INBOX_TOKEN` in `.env`. Each run collects the shared posts first; if the Worker
-   cannot be reached, the run goes on with the exports and what was collected before.
+4. Set up the private Telegram bot as in [worker/README.md](worker/README.md), then set `inbox_dir`
+   in `config.yaml` and `INBOX_URL` and `INBOX_TOKEN` in `.env`.
+5. Copy job posts from the WhatsApp groups (select messages → share) to the bot. Each run collects
+   them first; if the Worker cannot be reached, the run goes on with what was collected before.
 
 ## Run
 
@@ -68,17 +67,15 @@ The digest is printed, saved under `data/digests/`, and sent to Telegram when `t
 
 `/run` in the bot starts `.github/workflows/run.yml` in a private repo that holds my profile and the
 agent's memory (`data/`, `inbox/`). The workflow checks out this repo and the skills, runs the agent,
-and commits what it learned back to the private repo. Chat exports are never committed; each run
-downloads the ones shared to the bot. Secrets live in the private repo's Actions secrets. A private
+and commits what it learned back to the private repo. Secrets live in the private repo's Actions secrets. A private
 repo keeps the run's logs private too.
 
 ## Privacy
 
-- Personal files (profile, exports, memory, API key) stay out of git.
+- Personal files (profile, inbox, memory, API key) stay out of git.
 - The profile sent to the model has no name, phone number or ID.
-- Exports contain other people's phone numbers. Only the job text and links are used.
-- Groups that block exporting are respected, not worked around.
-- The cloud run's data lives in a private repo; exports there exist only on the runner during a run.
+- The sender line WhatsApp adds to copied messages, with its name or number, is dropped before saving.
+- The cloud run's data lives in a private repo.
 
 ## Tests
 
